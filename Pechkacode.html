@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Мини-движок — demo</title>
+  <style>
+    html,body { height:100%; margin:0; display:flex; align-items:center; justify-content:center; background:#111; color:#eee; font-family:Inter, system-ui, sans-serif; }
+    #game { border:6px solid #222; box-shadow: 0 10px 30px rgba(0,0,0,.6); background:#000; }
+    .ui {
+      position: absolute; top:12px; left:12px; color:#ddd; font-size:13px;
+      background:rgba(0,0,0,0.4); padding:8px 10px; border-radius:8px;
+      border:1px solid rgba(255,255,255,0.03);
+    }
+    a { color: #7ee; }
+  </style>
+</head>
+<body>
+  <div style="position:relative;">
+    <canvas id="game" width="900" height="600"></canvas>
+    <div class="ui">
+      <div><strong>Мини-движок</strong> — WASD / стрелки для движения</div>
+      <div style="margin-top:6px">Пауза: <kbd>P</kbd> — Сброс: <kbd>R</kbd></div>
+    </div>
+  </div>
+
+<script>
+/* ======================
+   Конфигурация / хелперы
+   ====================== */
+const CONFIG = {
+  width: 900, height: 600,
+  fixedStep: 1 / 60,    // фиксированный шаг физики (сек)
+  maxFrameSkip: 5,
+  gravity: 900          // px/s^2
+};
+
+function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+/* ======================
+   Лоадер ресурсов
+   ====================== */
+class Loader {
+  constructor(){ this.images = new Map(); }
+  loadImages(map){
+    // map: { key: url }
+    const promises = Object.entries(map).map(([k,url]) => new Promise((res,rej) => {
+      const img = new Image();
+      img.onload = () => { this.images.set(k,img); res(img); };
+      img.onerror = rej;
+      img.src = url;
+    }));
+    return Promise.all(promises);
+  }
+  img(key){ return this.images.get(key); }
+}
+
+/* ======================
+   Ввод
+   ====================== */
+class Input {
+  constructor(){
+    this.keys = new Set();
+    window.addEventListener('keydown', e => {
+      this.keys.add(e.key);
+    });
+    window.addEventListener('keyup', e => {
+      this.keys.delete(e.key);
+    });
+  }
+  is(k){ return this.keys.has(k); }
+}
+
+/* ======================
+   Сущность / компонент-подобная архитектура
+   ====================== */
+class Entity {
+  constructor(x=0,y=0,w=32,h=32){
+    this.x = x; this.y = y;
+    this.w = w; this.h = h;
+    this.vx = 0; this.vy = 0; // скорость
+    this.ax = 0; this.ay = 0; // ускорение
+    this.color = '#ff6';
+    this.solid = true;
+    this.sprite = null; // {img, sx, sy, sw, sh}
+    this.name = '';
+  }
+  update(dt){}
+  draw(ctx){
+    if(this.sprite && this.sprite.img){
+      const s = this.sprite;
+      ctx.drawImage(s.img, s.sx||0, s.sy||0, s.sw||s.img.width, s.sh||s.img.height, Math.round(this.x), Math.round(this.y), this.w, this.h);
+    } else {
+      ctx.fillStyle = this.color;
+      ctx.fillRect(Math.round(this.x), Math.round(this.y), this.w, this.h);
+    }
+  }
+  // простая AABB
+  intersects(other){
+    return !(this.x + this.w <= other.x ||
+             other.x + other.w <= this.x ||
+             this.y + this.h <= other.y ||
+             other.y + other.h <= this.y);
+  }
+}
+
+/* ======================
+   Сцена / мир
+   ====================== */
+class Scene {
+  constructor(){
+    this.entities = [];
+    this.gravityEnabled = true;
+  }
+  add(e){ this.entities.push(e); return e; }
+  remove(e){ this.entities = this.entities.filter(x=>x!==e); }
+  update(dt){
+    // простая физика: интеграция скорости
+    for(const e of this.entities){
+      if(this.gravityEnabled) e.ay += CONFIG.gravity;
+      e.vx += e.ax * dt;
+      e.vy += e.ay * dt;
+      e.x += e.vx * dt;
+      e.y += e.vy * dt;
+      // простой world bounds
+      if(e.y + e.h > CONFIG.height){
+        e.y = CONFIG.height - e.h;
+        e.vy = 0;
+      }
+      e.update(dt);
+    }
+    // простая коллизия AABB — остановка при столкновении (наивно)
+    for(let i=0;i<this.entities.length;i++){
+      for(let j=i+1;j<this.entities.length;j++){
+        const a = this.entities[i], b = this.entities[j];
+        if(!a.solid || !b.solid) continue;
+        if(a.intersects(b)){
+          // проекция минимального смещения (MTV) простым способом
+          const overlapX = (a.x + a.w/2) - (b.x + b.w/2);
+          const overlapY = (a.y + a.h/2) - (b.y + b.h/2);
+          const penX = (a.w + b.w)/2 - Math.abs(overlapX);
+          const penY = (a.h + b.h)/2 - Math.abs(overlapY);
+          if(penX < penY){
+            // push on X
+            const dir = overlapX > 0 ? 1 : -1;
+            a.x += dir * penX/2;
+            b.x -= dir * penX/2;
+            // simple collision response: zero x velocities
+            const avgVx = (a.vx + b.vx)/2;
+            a.vx = avgVx; b.vx = avgVx;
+          } else {
+            const dir = overlapY > 0 ? 1 : -1;
+            a.y += dir * penY/2;
+            b.y -= dir * penY/2;
+            const avgVy = (a.vy + b.vy)/2;
+            a.vy = avgVy; b.vy = avgVy;
+          }
+        }
+      }
+    }
+  }
+  draw(ctx){
+    for(const e of this.entities) e.draw(ctx);
+  }
+}
+
+/* ======================
+   Game / loop с фиксированным шагом
+   ====================== */
+class Game {
+  constructor(ctx){
+    this.ctx = ctx;
+    this.canvas = ctx.canvas;
+    this.loader = new Loader();
+    this.input = new Input();
+    this.scene = new Scene();
+    this.running = false;
+    this.paused = false;
+
+    // временные переменные для цикла
+    this.accumulator = 0;
+    this.last = 0;
+
+    // bind клавиш для управления
+    window.addEventListener('keydown', e => {
+      if(e.key === 'p' || e.key === 'P') this.togglePause();
+      if(e.key === 'r' || e.key === 'R') this.reset();
+    });
+  }
+
+  async start(){
+    // (опционально) загружаем ресурсы
+    await this.loader.loadImages({
+      // можно заменить URL на свои локальные или внешние
+      'crate': 'https://i.imgur.com/6Y2i5hG.png' // небольшой пример-спрайт
+    }).catch(()=>{/* ignore load errors */});
+
+    this.setupScene();
+
+    this.running = true;
+    this.last = performance.now();
+    requestAnimationFrame(this.frame.bind(this));
+  }
+
+  setupScene(){
+    // игрок
+    const player = new Entity(120, 100, 48, 64);
+    player.color = '#4af';
+    player.name = 'player';
+    player.update = (dt) => {
+      // управление: стрелки или WASD
+      const speed = 280;
+      const jump = -420;
+      let left = this.input.is('ArrowLeft') || this.input.is('a') || this.input.is('A');
+      let right = this.input.is('ArrowRight') || this.input.is('d') || this.input.is('D');
+      if(left) player.vx = -speed;
+      else if(right) player.vx = speed;
+      else player.vx = 0;
+
+      // прыжок: если на земле (approx)
+      const onGround = player.y + player.h >= CONFIG.height - 0.01;
+      if((this.input.is('ArrowUp') || this.input.is('w') || this.input.is('W') || this.input.is(' ')) && onGround){
+        player.vy = jump;
+      }
+    };
+    this.scene.add(player);
+
+    // платформа (земля)
+    const ground = new Entity(0, CONFIG.height - 40, CONFIG.width, 40);
+    ground.color = '#2b2';
+    ground.solid = true;
+    ground.name = 'ground';
+    this.scene.add(ground);
+
+    // несколько коробок
+    for(let i=0;i<6;i++){
+      const box = new Entity(400 + i*48, CONFIG.height - 40 - 48 - i*8, 48, 48);
+      box.color = '#b53';
+      box.vx = (Math.random()-0.5)*80;
+      this.scene.add(box);
+    }
+
+    // пример спрайта (если картинка загрузилась)
+    const crateImg = this.loader.img('crate');
+    if(crateImg){
+      const crate = new Entity(200, CONFIG.height - 40 - 64, 64, 64);
+      crate.sprite = { img: crateImg };
+      crate.color = '#fff';
+      this.scene.add(crate);
+    }
+  }
+
+  togglePause(){ this.paused = !this.paused; }
+  reset(){
+    this.scene = new Scene();
+    this.setupScene();
+    this.accumulator = 0;
+  }
+
+  frame(now){
+    if(!this.running) return;
+    const dtMs = now - this.last;
+    this.last = now;
+    if(dtMs > 1000) dtMs = 1000; // safety clamp (not reassign allowed, but keep safe)
+    this.accumulator += dtMs / 1000;
+
+    // fixed-step loop
+    let loops = 0;
+    const max = CONFIG.maxFrameSkip;
+    while(this.accumulator >= CONFIG.fixedStep && loops < max){
+      if(!this.paused) this.scene.update(CONFIG.fixedStep);
+      this.accumulator -= CONFIG.fixedStep;
+      loops++;
+    }
+
+    this.render();
+    requestAnimationFrame(this.frame.bind(this));
+  }
+
+  render(){
+    const ctx = this.ctx;
+    ctx.clearRect(0,0,CONFIG.width, CONFIG.height);
+
+    // фон
+    ctx.fillStyle = '#0b0b12';
+    ctx.fillRect(0,0,CONFIG.width, CONFIG.height);
+
+    // сетка (пример)
+    ctx.save();
+    ctx.globalAlpha = 0.06;
+    ctx.strokeStyle = '#fff';
+    for(let x=0;x<CONFIG.width; x+=50){
+      ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,CONFIG.height); ctx.stroke();
+    }
+    for(let y=0;y<CONFIG.height; y+=50){
+      ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(CONFIG.width,y); ctx.stroke();
+    }
+    ctx.restore();
+
+    // сущности
+    this.scene.draw(ctx);
+
+    // HUD
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(`Entities: ${this.scene.entities.length}`, 12, 16);
+    ctx.fillText(`Paused: ${this.paused ? 'YES' : 'NO'}`, 12, 32);
+  }
+}
+
+/* ======================
+   Инициализация
+   ====================== */
+(function(){
+  const canvas = document.getElementById('game');
+  canvas.width = CONFIG.width;
+  canvas.height = CONFIG.height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const game = new Game(ctx);
+  // стартуем
+  game.start();
+})();
+</script>
+</body>
+</html>
